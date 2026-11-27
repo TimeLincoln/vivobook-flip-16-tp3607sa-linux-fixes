@@ -1,0 +1,16 @@
+[Unit]
+Description=Recover from a stuck intel_hid tablet-mode switch
+After=systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tablet-mode-guard run
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

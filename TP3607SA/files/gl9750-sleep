@@ -1,0 +1,98 @@
+#!/bin/bash
+# systemd sleep hook for the Genesys GL9750 SD reader (17a0:9750).
+# pre:  keep the reader and its PCIe root port powered during sleep (no D3cold) - when the port is
+#       powered off in s2idle the GL9750 does not come back (link never trains, chip stays hung until
+#       reboot; a port remove/rescan does not revive it). Then unload sdhci_pci so the driver never
+#       talks to a dead chip.
+# post: reload the driver; if the reader is missing or unbound, remove + rescan; re-apply the ASPM
+#       L1.1/L1.2 disable; log how much of the sleep was spent in the deepest platform state (S0ix),
+#       to show whether keeping the port powered costs battery.
+# Installed to /usr/lib/systemd/system-sleep/ ; systemd calls it with $1=pre|post.
+
+VENDOR=0x17a0
+DEVICE=0x9750
+TAG=gl9750-sleep
+RES=/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us
+STATE=/run/gl9750-sleep.state
+
+log() { logger -t "$TAG" -- "$*"; }
+
+find_dev() {
+    for d in /sys/bus/pci/devices/*; do
+        [[ "$(cat "$d/vendor" 2>/dev/null)" == "$VENDOR" && "$(cat "$d/device" 2>/dev/null)" == "$DEVICE" ]] && { echo "$d"; return 0; }
+    done
+    return 1
+}
+
+disable_l1ss() {
+    local d=$1
+    for a in l1_2_aspm l1_1_aspm; do
+        [[ -w "$d/link/$a" ]] && echo 0 > "$d/link/$a" 2>/dev/null
+    done
+}
+
+no_d3cold() {   # reader and its upstream port
+    local d=$1 port
+    port=$(readlink -f "$d/..")
+    for x in "$d" "$port"; do
+        [[ -w "$x/d3cold_allowed" ]] && echo 0 > "$x/d3cold_allowed" 2>/dev/null
+    done
+    echo "d3cold_allowed reader=$(cat "$d/d3cold_allowed" 2>/dev/null) port $(basename "$port")=$(cat "$port/d3cold_allowed" 2>/dev/null)"
+}
+
+card_mounted() {
+    grep -q '^/dev/mmcblk' /proc/mounts
+}
+
+case "$1" in
+    pre)
+        echo "$(date +%s) $(cat "$RES" 2>/dev/null || echo -)" > "$STATE"
+        dev=$(find_dev)
+        if [[ -n "$dev" ]]; then
+            log "before suspend: $(no_d3cold "$dev")"
+        else
+            log "before suspend: reader not on the PCI bus (lost earlier; reboot to recover)"
+        fi
+        if card_mounted; then
+            log "SD card is mounted; leaving sdhci_pci loaded for this suspend"
+        elif lsmod | grep -q '^sdhci_pci '; then
+            if modprobe -r sdhci_pci 2>/dev/null; then
+                log "unloaded sdhci_pci before suspend"
+            else
+                log "could not unload sdhci_pci before suspend (in use?)"
+            fi
+        fi
+        ;;
+    post)
+        if read -r t0 r0 < "$STATE" 2>/dev/null && [[ $r0 != - ]]; then
+            t1=$(date +%s); r1=$(cat "$RES" 2>/dev/null)
+            slept=$((t1 - t0)); deep=$(( (r1 - r0) / 1000000 ))
+            pct=0; [[ $slept -gt 0 ]] && pct=$(( 100 * deep / slept ))
+            log "slept ${slept}s, deepest platform state (S0ix) ${deep}s (${pct}%)"
+        fi
+        rm -f "$STATE"
+        modprobe sdhci_pci 2>/dev/null
+        sleep 2
+        dev=$(find_dev)
+        if [[ -z "$dev" ]]; then
+            log "reader not on PCI bus after resume; rescanning"
+            echo 1 > /sys/bus/pci/rescan
+            sleep 2
+            dev=$(find_dev)
+        elif [[ ! -e "$dev/driver" ]]; then
+            log "reader present but no driver bound after resume; removing and rescanning $(basename "$dev")"
+            echo 1 > "$dev/remove"
+            sleep 1
+            echo 1 > /sys/bus/pci/rescan
+            sleep 2
+            dev=$(find_dev)
+        fi
+        if [[ -n "$dev" && -e "$dev/driver" ]]; then
+            disable_l1ss "$dev"
+            log "resume ok: $(basename "$dev") driver=$(basename "$(readlink "$dev/driver")") l1_2_aspm=$(cat "$dev/link/l1_2_aspm" 2>/dev/null)"
+        else
+            log "reader lost after resume; reboot to recover it"
+        fi
+        ;;
+esac
+exit 0

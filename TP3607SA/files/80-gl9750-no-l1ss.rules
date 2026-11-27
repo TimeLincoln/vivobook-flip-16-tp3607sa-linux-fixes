@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x17a0", ATTR{device}=="0x9750", ATTR{link/l1_2_aspm}="0", ATTR{link/l1_1_aspm}="0"

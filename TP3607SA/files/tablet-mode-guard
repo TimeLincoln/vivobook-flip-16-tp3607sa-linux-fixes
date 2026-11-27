@@ -1,0 +1,288 @@
+#!/usr/bin/python3 -I
+"""tablet-mode-guard: recover from a stuck intel_hid tablet-mode switch (ASUS TP3607SA).
+
+Commands:
+  run [--dry-run]        daemon (systemd service). --dry-run logs instead of resetting.
+  status                 print switch state and watched devices
+  reset                  reload intel_hid now (switch goes back to laptop mode)
+  reset-if-on [--reason R]  reload intel_hid only if the switch is ON (used by the sleep hook)
+
+Daemon behaviour, only while the tablet switch is ON:
+  * typing on the internal keyboard (>= THRESHOLD presses within WINDOW s, after GRACE s
+    in tablet mode) -> reset
+  * Volume Down held >= HOLD s on any device -> reset
+  * counts Backspace / Delete presses and autorepeats per device and logs the counts
+    (never which keys were typed) when tablet mode ends or every 60 s
+Resets are rate-limited by COOLDOWN s. Never grabs a device; input still reaches GNOME.
+"""
+import argparse, array, fcntl, glob, os, select, struct, subprocess, sys, time
+
+SWITCH_NAME = "Intel HID switches"
+INTERNAL_KBD = "AT Translated Set 2 keyboard"
+
+EV_KEY, EV_SW = 0x01, 0x05
+SW_TABLET_MODE = 1
+KEY_BACKSPACE, KEY_DELETE, KEY_VOLUMEDOWN = 14, 111, 114
+# keys that count as "typing": KEY_1..KEY_BACKSPACE, KEY_Q..KEY_ENTER, KEY_A..KEY_GRAVE,
+# KEY_BACKSLASH..KEY_SLASH, KEY_SPACE
+TYPING_KEYS = set(range(2, 15)) | set(range(16, 29)) | set(range(30, 42)) | set(range(43, 54)) | {57}
+
+EVENT_FMT = "llHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+
+
+def IOC_READ(nr, size):
+    return (2 << 30) | (size << 16) | (ord("E") << 8) | nr
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def dev_name(path):
+    try:
+        with open(f"/sys/class/input/{os.path.basename(path)}/device/name") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def key_caps(path):
+    try:
+        with open(f"/sys/class/input/{os.path.basename(path)}/device/capabilities/key") as f:
+            n = 0
+            for w in f.read().split():
+                n = (n << 64) | int(w, 16)
+            return n
+    except (OSError, ValueError):
+        return 0
+
+
+def switch_path():
+    for p in glob.glob("/dev/input/event*"):
+        if dev_name(p) == SWITCH_NAME:
+            return p
+    return None
+
+
+def read_tablet_state(fd):
+    buf = array.array("B", [0] * 4)
+    fcntl.ioctl(fd, IOC_READ(0x1B, 4), buf)  # EVIOCGSW
+    return bool(buf[0] >> SW_TABLET_MODE & 1)
+
+
+def tablet_state():
+    """True/False, or None if the switch device does not exist (= laptop mode)."""
+    p = switch_path()
+    if not p:
+        return None
+    fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        return read_tablet_state(fd)
+    finally:
+        os.close(fd)
+
+
+def reload_intel_hid(reason, dry_run=False):
+    if dry_run:
+        log(f"[dry-run] would reload intel_hid ({reason})")
+        return True
+    log(f"resetting tablet switch: reloading intel_hid ({reason})")
+    r1 = subprocess.run(["modprobe", "-r", "intel_hid"], capture_output=True, text=True)
+    r2 = subprocess.run(["modprobe", "intel_hid"], capture_output=True, text=True)
+    ok = r1.returncode == 0 and r2.returncode == 0
+    if not ok:
+        log(f"reload failed: {r1.stderr.strip()} {r2.stderr.strip()}")
+    return ok
+
+
+class Guard:
+    def __init__(self, a):
+        self.a = a
+        self.devs = {}            # path -> dict(fd, name, kbd, vol, bs)
+        self.tablet = False
+        self.tablet_since = 0.0
+        self.typing = []          # timestamps of internal-keyboard typing presses
+        self.vol_down_at = None   # time Volume Down went down
+        self.last_reset = 0.0
+        self.diag = {}            # name -> [backspace, delete, autorepeat]
+        self.last_diag_log = 0.0
+
+    # ---- device management ----
+    def rescan(self):
+        present = set(glob.glob("/dev/input/event*"))
+        for p in list(self.devs):
+            if p not in present:
+                self.drop(p)
+        for p in present - set(self.devs):
+            name = dev_name(p)
+            if not name:
+                continue
+            caps = key_caps(p)
+            is_switch = name == SWITCH_NAME
+            info = dict(name=name, switch=is_switch, kbd=name == INTERNAL_KBD,
+                        vol=bool(caps >> KEY_VOLUMEDOWN & 1),
+                        bs=bool(caps >> KEY_BACKSPACE & 1 or caps >> KEY_DELETE & 1))
+            if not (info["switch"] or info["kbd"] or info["vol"] or info["bs"]):
+                continue
+            try:
+                info["fd"] = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            self.devs[p] = info
+            if is_switch:
+                log(f"tablet switch appeared ({p})")
+                self.set_tablet(read_tablet_state(info["fd"]))
+
+    def drop(self, p):
+        info = self.devs.pop(p)
+        try:
+            os.close(info["fd"])
+        except OSError:
+            pass
+        if info["switch"]:
+            log("tablet switch device removed -> laptop mode")
+            self.set_tablet(False)
+
+    # ---- state ----
+    def set_tablet(self, on):
+        if on == self.tablet:
+            return
+        self.tablet = on
+        now = time.monotonic()
+        if on:
+            self.tablet_since = now
+            self.typing.clear()
+            self.diag.clear()
+            self.last_diag_log = now
+            log("tablet mode ON")
+        else:
+            self.flush_diag("tablet mode OFF")
+            self.typing.clear()
+
+    def flush_diag(self, why):
+        if self.diag:
+            parts = [f"{n}: backspace={c[0]} delete={c[1]} autorepeat={c[2]}" for n, c in self.diag.items()]
+            log(f"{why}; key counts while in tablet mode -> " + "; ".join(parts))
+        elif why:
+            log(why)
+        self.diag.clear()
+        self.last_diag_log = time.monotonic()
+
+    def try_reset(self, reason):
+        now = time.monotonic()
+        if now - self.last_reset < self.a.cooldown:
+            return
+        self.last_reset = now
+        self.flush_diag(f"stuck switch suspected ({reason})")
+        reload_intel_hid(reason, self.a.dry_run)
+        if not self.a.dry_run:
+            self.set_tablet(False)
+
+    # ---- events ----
+    def handle(self, info, etype, code, value):
+        now = time.monotonic()
+        if etype == EV_SW and code == SW_TABLET_MODE and info["switch"]:
+            self.set_tablet(bool(value))
+            return
+        if etype != EV_KEY:
+            return
+        if code == KEY_VOLUMEDOWN:
+            if value == 1:
+                self.vol_down_at = now
+            elif value == 0:
+                self.vol_down_at = None
+        if not self.tablet:
+            return
+        if code in (KEY_BACKSPACE, KEY_DELETE) and value in (1, 2):
+            c = self.diag.setdefault(info["name"], [0, 0, 0])
+            if value == 2:
+                c[2] += 1
+            elif code == KEY_BACKSPACE:
+                c[0] += 1
+            else:
+                c[1] += 1
+        if info["kbd"] and value == 1 and code in TYPING_KEYS:
+            if now - self.tablet_since < self.a.grace:
+                return
+            self.typing = [t for t in self.typing if now - t <= self.a.window]
+            self.typing.append(now)
+            if len(self.typing) >= self.a.threshold:
+                self.try_reset(f"{len(self.typing)} keys typed on internal keyboard within {self.a.window}s")
+                self.typing.clear()
+
+    def tick(self):
+        now = time.monotonic()
+        if self.vol_down_at is not None and now - self.vol_down_at >= self.a.hold:
+            self.vol_down_at = None
+            if self.tablet:
+                self.try_reset(f"Volume Down held {self.a.hold}s")
+            else:
+                log(f"Volume Down held {self.a.hold}s but tablet mode is off; nothing to do")
+        if self.tablet and self.diag and now - self.last_diag_log >= 60:
+            self.flush_diag("tablet mode still ON")
+
+    def run(self):
+        log(f"started (threshold={self.a.threshold} keys/{self.a.window}s, grace={self.a.grace}s, "
+            f"hold={self.a.hold}s, cooldown={self.a.cooldown}s{', DRY RUN' if self.a.dry_run else ''})")
+        last_scan = 0.0
+        while True:
+            now = time.monotonic()
+            if now - last_scan >= 2:
+                self.rescan()
+                last_scan = now
+            fds = {i["fd"]: (p, i) for p, i in self.devs.items()}
+            try:
+                ready, _, _ = select.select(list(fds), [], [], 0.5)
+            except (OSError, ValueError):
+                ready = []
+                last_scan = 0
+            for fd in ready:
+                p, info = fds[fd]
+                try:
+                    data = os.read(fd, EVENT_SIZE * 64)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    if p in self.devs:
+                        self.drop(p)
+                    continue
+                for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+                    _, _, etype, code, value = struct.unpack_from(EVENT_FMT, data, off)
+                    self.handle(info, etype, code, value)
+            self.tick()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["run", "status", "reset", "reset-if-on"])
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--reason", default="manual")
+    ap.add_argument("--threshold", type=int, default=8, help="typing presses that count as real typing")
+    ap.add_argument("--window", type=float, default=3.0, help="seconds for --threshold")
+    ap.add_argument("--grace", type=float, default=5.0, help="ignore typing this long after tablet mode turns on")
+    ap.add_argument("--hold", type=float, default=3.0, help="Volume Down hold time for the escape")
+    ap.add_argument("--cooldown", type=float, default=30.0, help="minimum seconds between resets")
+    a = ap.parse_args()
+
+    if a.command == "status":
+        s = tablet_state()
+        print("tablet switch:", "not present (laptop mode)" if s is None else ("ON" if s else "OFF"))
+        print("intel_hid enable_sw_tablet_mode:",
+              open("/sys/module/intel_hid/parameters/enable_sw_tablet_mode").read().strip()
+              if os.path.exists("/sys/module/intel_hid/parameters/enable_sw_tablet_mode") else "module not loaded")
+        return 0
+    if a.command == "reset":
+        return 0 if reload_intel_hid(a.reason, a.dry_run) else 1
+    if a.command == "reset-if-on":
+        if tablet_state():
+            return 0 if reload_intel_hid(a.reason, a.dry_run) else 1
+        return 0
+    try:
+        Guard(a).run()
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

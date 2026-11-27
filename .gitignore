@@ -1,0 +1,4 @@
+# per-run install logs (machine-specific)
+logs/
+__pycache__/
+*.pyc

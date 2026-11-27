@@ -1,0 +1,8 @@
+#!/bin/bash
+# systemd sleep hook: after resume, reset the tablet switch if it is ON,
+# so the lock screen never comes back stuck in tablet mode.
+# Installed to /usr/lib/systemd/system-sleep/tablet-mode-guard
+[[ "$1" == post ]] || exit 0
+out=$(/usr/local/bin/tablet-mode-guard reset-if-on --reason "resume from $2" 2>&1)
+[[ -n "$out" ]] && logger -t tablet-mode-guard -- "$out"
+exit 0
